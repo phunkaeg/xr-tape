@@ -136,6 +136,7 @@ recorded everything, right up until you read the results.
 | `tools/Invoke-XrTape.ps1` | run an application under the layer, with the guards |
 | `tools/Test-XrTape.ps1` | selftest, then tape and check every client found |
 | `docs/SCHEMA.md` | the trace format, and its versioning promise |
+| `CHANGELOG.md` | [recent changes](CHANGELOG.md) |
 | `docs/CHECKS.md` | every check, and what is not covered |
 
 The Windows SDK and OpenXR headers are required to build. A pinned copy is bundled under
