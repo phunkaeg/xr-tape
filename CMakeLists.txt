@@ -8,10 +8,8 @@ if(NOT WIN32)
     message(FATAL_ERROR "xr-tape targets Windows.")
 endif()
 
-# The OpenXR headers are the layer's ONLY dependency. It links no loader and no
-# graphics API: the loader calls us, and we call onward through function
-# pointers. One binary therefore covers D3D9/10/11/12, OpenGL and Vulkan, and it
-# cannot fail to build because a graphics SDK is missing.
+# The layer links no OpenXR loader. Its optional D3D11 capture uses Windows SDK
+# headers and the application's existing D3D11 objects.
 set(XRTAPE_OPENXR_INCLUDE "" CACHE PATH "Directory containing openxr/openxr.h")
 
 if(NOT XRTAPE_OPENXR_INCLUDE)
@@ -35,7 +33,7 @@ message(STATUS "xr-tape OpenXR headers: ${XRTAPE_OPENXR_INCLUDE}")
 # The .def publishes xrNegotiateLoaderApiLayerInterface UNDECORATED. Required on x86, where
 # XRAPI_CALL's __stdcall would otherwise export _name@12 and the loader would report the
 # layer as not present. Harmless on x64. See layer/xrtape_layer.def.
-add_library(xrtape_layer SHARED layer/xrtape_layer.cpp)
+add_library(xrtape_layer SHARED layer/xrtape_layer.cpp layer/xrtape_pixels.cpp)
 if(MSVC)
     target_sources(xrtape_layer PRIVATE layer/xrtape_layer.def)
 endif()

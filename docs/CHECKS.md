@@ -30,7 +30,7 @@ evidence of validity.**
 | `runtime_identified` | no runtime record, or its name does not match `--expect-runtime` | `FAIL-XR-006` |
 | `no_silent_truncation` | the frame cap was hit, or the trace has no footer | |
 | `session_reached_focused` | the session never reached `FOCUSED` | `FAIL-XR-001` |
-| `frame_contract` | a frame ended without a matching begin or wait | `FAIL-XR-007` |
+| `frame_contract` | a frame call was rejected or duplicated, or a frame ended without a matching begin or wait | `FAIL-XR-007` |
 | `frame_loop_advances` | display time stops advancing while the session lives | `FAIL-XR-004` |
 
 ## Composition
@@ -188,15 +188,9 @@ riding the head · `FAIL-STR-023` per-eye LOD and billboard divergence ·
 `FAIL-STR-024` one eye black on specific screens · `FAIL-STR-029` a captured eye
 containing an older frame.
 
-An opt-in pixel extension is feasible, but it is not renderer-neutral. A D3D11
-implementation must retain the application's enumerated textures, copy the
-submitted subresources with correct array-slice and GPU synchronization before
-reuse, and write images or hashes out of the interception path. D3D12, Vulkan,
-OpenGL, and legacy bridge routes each require separate ownership and
-synchronization code. Until those backends exist and are falsified separately,
-`SKIP` is the only honest result for pixel-content checks.
-See [PIXEL_CAPTURE.md](PIXEL_CAPTURE.md) for an implementation-ready staged
-design and falsification matrix.
+The optional [D3D11 pixel capture and comparator](PIXEL_CAPTURE.md) measure the
+submitted eye content separately. Capture on another binding, or a failed
+readback, yields no comparable pixels.
 
 **Needs the game, or a person:**
 world scale, comfort, depth judgement, whether an unlit hand reads in a dark

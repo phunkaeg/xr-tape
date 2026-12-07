@@ -251,6 +251,20 @@ def fault_missing_begin(records):
     records.remove(target)
 
 
+def fault_rejected_ends(records):
+    for record in _frames_of(records, "end"):
+        record["result"] = -23  # XR_ERROR_LAYER_INVALID
+
+
+def fault_missing_end_record(records):
+    records.remove(_frames_of(records, "end")[0])
+
+
+def fault_duplicate_end_record(records):
+    end = _frames_of(records, "end")[0]
+    records.insert(records.index(end) + 1, copy.deepcopy(end))
+
+
 def fault_display_time_regression(records):
     # Move the located and submitted times together. Changing only the submitted
     # one also breaks the pair-shares-display-time check, which would leave this
@@ -326,6 +340,10 @@ MATRIX = [
     ("zero_layers", fault_zero_layers, {"never_submits_zero_layers"}),
     ("over_budget", fault_over_budget, {"layer_budget"}),
     ("missing_begin", fault_missing_begin, {"frame_contract"}),
+    ("rejected_ends", fault_rejected_ends, {"frame_contract"}),
+    ("missing_end_record", fault_missing_end_record, {"no_silent_truncation"}),
+    ("duplicate_end_record", fault_duplicate_end_record,
+     {"frame_contract", "no_silent_truncation", "frame_loop_advances"}),
     ("display_time_regression", fault_display_time_regression, {"frame_loop_advances"}),
     ("display_time_mismatch", fault_display_time_mismatch,
      {"eye_pair_shares_display_time"}),
@@ -369,6 +387,24 @@ def main():
             failures.append("nominal trace did not pass every check: %s" % bad)
         else:
             print("  PASS all %d checks pass on a well-formed trace" % len(nominal))
+        records = nominal_records()
+        for end in _frames_of(records, "end"):
+            layer = end["layers"][0]
+            layer["space"] = 999
+            for view in layer["views"]:
+                view["pose"]["p"][0] += 1.0
+        offset = statuses(write_trace(records, tmp, "different-space"))
+        if offset["submitted_pose_matches_located"] != xt.SKIP or any(
+                offset[n] != xt.PASS for n in offset if n != "submitted_pose_matches_located"):
+            failures.append("different-space pose was compared without a transform")
+        else:
+            print("  PASS pose comparison skips unrelated reference spaces")
+
+        records = nominal_records()
+        fault_rejected_ends(records)
+        trace = xt.Trace(write_trace(records, tmp, "all-rejected"))
+        if trace.rendered_frames or not any(r.status == xt.FAIL for r in xt.run_checks(trace)):
+            failures.append("rejected end calls counted as successful submissions")
         print("")
 
         print("falsification matrix")

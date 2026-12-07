@@ -27,7 +27,8 @@ param(
     [int]$MaxFrames = 0,
     [int]$TimeoutSeconds = 180,
     [switch]$Check,
-    [string]$ExpectRuntime
+    [string]$ExpectRuntime,
+    [ValidateRange(0, 16)][int]$CaptureFrames = 0
 )
 
 $ErrorActionPreference = 'Stop'
@@ -97,6 +98,7 @@ $saved = @{
     XR_ENABLE_API_LAYERS = $env:XR_ENABLE_API_LAYERS
     XRTAPE_DIR          = $env:XRTAPE_DIR
     XRTAPE_MAX_FRAMES   = $env:XRTAPE_MAX_FRAMES
+    XRTAPE_CAPTURE_FRAMES = $env:XRTAPE_CAPTURE_FRAMES
     XRTAPE_STAMP_FILE   = $env:XRTAPE_STAMP_FILE
     XR_RUNTIME_JSON     = $env:XR_RUNTIME_JSON
 }
@@ -105,6 +107,9 @@ try {
     $env:XR_ENABLE_API_LAYERS = 'XR_APILAYER_XRTAPE_recorder'
     $env:XRTAPE_DIR = $TraceDir
     if ($MaxFrames -gt 0) { $env:XRTAPE_MAX_FRAMES = "$MaxFrames" }
+    if ($PSBoundParameters.ContainsKey('CaptureFrames')) {
+        $env:XRTAPE_CAPTURE_FRAMES = "$CaptureFrames"
+    }
     if ($StampFile) { $env:XRTAPE_STAMP_FILE = [IO.Path]::GetFullPath($StampFile) }
     if ($RuntimeJson) { $env:XR_RUNTIME_JSON = [IO.Path]::GetFullPath($RuntimeJson) }
 

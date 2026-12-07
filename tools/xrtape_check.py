@@ -52,6 +52,7 @@ class Frame:
         self.wait = None
         self.begin = None
         self.views = None
+        self.view_samples = []
         self.end = None
 
     @property
@@ -87,6 +88,9 @@ class Trace:
         self.stamps = []
         self.footer = None
         self.frames = []
+        self.frame_calls = []
+        self.duplicate_calls = []
+        self.unassigned_views = 0
         self.malformed = 0
         self._load()
 
@@ -98,7 +102,10 @@ class Trace:
             if not line:
                 continue
             try:
-                records.append(json.loads(line))
+                record = json.loads(line)
+                if not isinstance(record, dict):
+                    raise ValueError("expected trace object")
+                records.append(record)
             except ValueError:
                 # A truncated final line is normal if a process was killed. Count
                 # it rather than dropping it silently.
@@ -107,7 +114,6 @@ class Trace:
 
     def _ingest(self, records):
         by_key = {}
-        order = []
         for record in records:
             kind = record.get("r")
             if kind == "header":
@@ -133,27 +139,35 @@ class Trace:
             elif kind == "footer":
                 self.footer = record
             elif kind in ("wait", "begin", "views", "end"):
-                # Correlate on the layer's own wait counter, NOT on displayTime.
-                # Using displayTime as the key would put a frame whose views were
-                # located for one time and submitted for another into two
-                # separate frames - and silently turn the check that exists to
-                # catch exactly that into a skip.
-                #
-                # Limitation, stated rather than hidden: an application that
-                # waits for frame N+1 on another thread before ending frame N
-                # will correlate approximately. See docs/SCHEMA.md.
-                key = record.get("seq")
-                if key is None:
-                    key = "t:%s" % record.get("displayTime")
-                if key not in by_key:
-                    by_key[key] = Frame(key)
-                    order.append(key)
-                setattr(by_key[key], kind, record)
-        self.frames = [by_key[k] for k in order]
+                if kind != "views":
+                    self.frame_calls.append(record)
+                    if record.get("result", 0) < 0:
+                        continue
+                seq = record.get("seq")
+                if not seq and kind == "views":
+                    self.unassigned_views += 1
+                    continue
+                session = record.get("session")
+                key = (session, seq) if seq else (session, seq, len(self.frame_calls))
+                frame = by_key.setdefault(key, Frame(seq))
+                if kind == "views":
+                    frame.view_samples.append(record)
+                elif getattr(frame, kind) is not None:
+                    self.duplicate_calls.append((kind, seq))
+                    # Keep the original evidence too. This also catches old
+                    # traces whose producer reused a sequence during pipelining.
+                    frame = Frame(seq)
+                    by_key[(session, seq, len(self.frame_calls))] = frame
+                setattr(frame, kind, record)
+        self.frames = sorted(by_key.values(), key=lambda f: f.key or 0)
 
     @property
     def rendered_frames(self):
         return [f for f in self.frames if f.end is not None]
+
+    @property
+    def rejected_frame_calls(self):
+        return [call for call in self.frame_calls if call.get("result", 0) < 0]
 
     @property
     def view_count(self):
@@ -251,7 +265,7 @@ def check_trace_is_readable(trace, opts):
     detail = "schema %s, %s frames, exe %s" % (
         schema, len(trace.frames), trace.header.get("exe", "?"))
     if trace.malformed:
-        detail += ", %d malformed line(s)" % trace.malformed
+        return Result("trace_is_readable", FAIL, detail + ", %d malformed line(s)" % trace.malformed)
     return Result("trace_is_readable", PASS, detail)
 
 
@@ -280,6 +294,11 @@ def check_no_silent_truncation(trace, opts):
         return Result("no_silent_truncation", FAIL,
                       "recording hit the %s-frame cap; this trace is a prefix, not a run"
                       % trace.footer.get("maxFrames"))
+    attempted = sum(call["r"] == "end" for call in trace.frame_calls)
+    if trace.footer.get("recordedFrames") != attempted:
+        return Result("no_silent_truncation", FAIL,
+                      "footer reports %s end calls, trace contains %d"
+                      % (trace.footer.get("recordedFrames"), attempted))
     return Result("no_silent_truncation", PASS,
                   "%s frames recorded, cap %s" % (trace.footer.get("recordedFrames"),
                                                   trace.footer.get("maxFrames")))
@@ -309,11 +328,19 @@ def check_stereo_view_count_is_2(trace, opts):
 def check_frame_contract(trace, opts):
     """Wait, begin and end must pair up. XR-005; five of eleven surveyed mods got
     this wrong."""
-    if not trace.frames:
+    if not trace.frames and not trace.frame_calls:
         return Result("frame_contract", SKIP, "no frames")
     missing_begin = [f.key for f in trace.frames if f.end is not None and f.begin is None]
     end_without_wait = [f.key for f in trace.frames if f.end is not None and f.wait is None]
     problems = []
+    rejected = trace.rejected_frame_calls
+    if rejected:
+        first = rejected[0]
+        problems.append("%d rejected frame call(s), first %s returned %s"
+                        % (len(rejected), first["r"], first["result"]))
+    if trace.duplicate_calls:
+        problems.append("%d duplicate frame call record(s), first %s"
+                        % (len(trace.duplicate_calls), trace.duplicate_calls[0]))
     if missing_begin:
         problems.append("%d frame(s) ended without a begin (first: %s)"
                         % (len(missing_begin), missing_begin[0]))
@@ -325,6 +352,8 @@ def check_frame_contract(trace, opts):
     waits = sum(1 for f in trace.frames if f.wait)
     begins = sum(1 for f in trace.frames if f.begin)
     ends = sum(1 for f in trace.frames if f.end)
+    if not ends:
+        return Result("frame_contract", SKIP, "no successful end-frame records", "FAIL-XR-007")
     return Result("frame_contract", PASS,
                   "wait %d, begin %d, end %d" % (waits, begins, ends), "FAIL-XR-007")
 
@@ -336,10 +365,14 @@ def check_frame_loop_advances(trace, opts):
     if len(rendered) < 2:
         return Result("frame_loop_advances", SKIP, "fewer than two submitted frames",
                       "FAIL-XR-004")
-    times = [f.display_time for f in rendered if f.display_time]
+    sessions = {}
+    for f in rendered:
+        if f.display_time:
+            sessions.setdefault(f.end.get("session"), []).append(f.display_time)
+    times = [t for series in sessions.values() for t in series]
     if len(times) < 2:
         return Result("frame_loop_advances", SKIP, "no display times recorded", "FAIL-XR-004")
-    regressions = sum(1 for a, b in zip(times, times[1:]) if b <= a)
+    regressions = sum(b <= a for series in sessions.values() for a, b in zip(series, series[1:]))
     if regressions:
         return Result("frame_loop_advances", FAIL,
                       "%d non-advancing display time(s)" % regressions, "FAIL-XR-004")
@@ -350,8 +383,10 @@ def check_frame_loop_advances(trace, opts):
 def check_never_submits_zero_layers(trace, opts):
     """Submitting nothing is not the safe default it looks like: the runtime has
     nothing to composite and the view freezes while the flat game runs on."""
-    offenders = [f.key for f in trace.rendered_frames
-                 if f.should_render and f.end.get("layerCount", 0) == 0]
+    renderable = [f for f in trace.rendered_frames if f.wait and f.should_render]
+    if not renderable:
+        return Result("never_submits_zero_layers", SKIP, "no accepted frames with shouldRender true")
+    offenders = [f.key for f in renderable if f.end.get("layerCount", 0) == 0]
     if not offenders:
         return Result("never_submits_zero_layers", PASS, "no empty submissions")
     return Result("never_submits_zero_layers", FAIL,
@@ -364,6 +399,8 @@ def check_layer_budget(trace, opts):
     the whole frame, and the headset freezes while the flat game keeps running."""
     if not trace.system or not trace.system.get("maxLayerCount"):
         return Result("layer_budget", SKIP, "system max layer count unknown")
+    if not trace.rendered_frames:
+        return Result("layer_budget", SKIP, "no accepted submissions")
     budget = trace.system["maxLayerCount"]
     worst = 0
     offenders = []
@@ -512,28 +549,40 @@ def check_submitted_pose_matches_located(trace, opts):
     FAIL-XR-011."""
     worst, worst_key = 0.0, None
     compared = 0
-    for frame, left, right in _paired_views(trace):
-        located = frame.views.get("views") if frame.views else None
-        if not located or len(located) != 2:
-            continue
-        compared += 1
-        for submitted, ref in ((left, located[0]), (right, located[1])):
-            delta = max(abs(a - b) for a, b in
-                        zip(submitted["pose"]["p"], ref["pose"]["p"]))
-            delta = max(delta, max(abs(a - b) for a, b in
-                                   zip(submitted["pose"]["o"], ref["pose"]["o"])))
-            if delta > worst:
-                worst, worst_key = delta, frame.key
+    skipped = 0
+    for frame in trace.rendered_frames:
+        for layer in frame.projection_layers():
+            submitted = layer.get("views", [])
+            if len(submitted) != 2:
+                continue
+            space = layer.get("space")
+            matches = [sample for sample in frame.view_samples if space and
+                       sample.get("space") == space and len(sample.get("views", [])) == 2]
+            if not matches:
+                skipped += 1
+                continue
+            located = next((s for s in reversed(matches) if s.get("displayTime") == frame.display_time),
+                           matches[-1])["views"]
+            compared += 1
+            for view, ref in zip(submitted, located):
+                position = max(abs(a - b) for a, b in zip(view["pose"]["p"], ref["pose"]["p"]))
+                orientation = list(zip(view["pose"]["o"], ref["pose"]["o"]))
+                rotation = min(max(abs(a - b) for a, b in orientation),
+                               max(abs(a + b) for a, b in orientation))
+                delta = max(position, rotation)
+                if delta > worst:
+                    worst, worst_key = delta, frame.key
     if compared == 0:
         return Result("submitted_pose_matches_located", SKIP,
-                      "no frame carried both located and submitted views", "FAIL-XR-011")
+                      "no located and submitted view pairs in the same reference space", "FAIL-XR-011")
     tolerance = opts.get("pose_tolerance", 1e-5)
     if worst > tolerance:
         return Result("submitted_pose_matches_located", FAIL,
                       "submitted pose differs from located by up to %.6g (frame %s), "
                       "tolerance %.6g" % (worst, worst_key, tolerance), "FAIL-XR-011")
     return Result("submitted_pose_matches_located", PASS,
-                  "%d frames, max difference %.3g" % (compared, worst), "FAIL-XR-011")
+                   "%d pairs, max difference %.3g, %d incomparable" % (compared, worst, skipped),
+                   "FAIL-XR-011")
 
 
 def check_eye_subimages_distinct(trace, opts):
@@ -696,6 +745,9 @@ def main(argv=None):
             "trace": str(path),
             "runtime": (trace.runtime or {}).get("name"),
             "frames": len(trace.frames),
+            "accepted_submissions": len(trace.rendered_frames),
+            "rejected_frame_calls": len(trace.rejected_frame_calls),
+            "unassigned_view_samples": trace.unassigned_views,
             "results": [{"name": r.name, "status": r.status, "detail": r.detail,
                          "atlas": r.atlas} for r in results],
             "passed": len(results) - len(failed) - len(skipped),
@@ -712,6 +764,8 @@ def main(argv=None):
     if trace.sessions:
         print("  binding  %s" % trace.sessions[0].get("binding"))
     print("  frames   %d submitted" % len(trace.rendered_frames))
+    if trace.unassigned_views:
+        print("  views    %d unassigned locate sample(s)" % trace.unassigned_views)
     print("")
 
     for result in results:

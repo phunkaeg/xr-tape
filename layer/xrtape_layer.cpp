@@ -1,8 +1,7 @@
 // xr-tape - an OpenXR API layer that records what an application submits.
 //
-// The layer owns nothing game-specific and links no graphics API. Everything it
-// records is an OpenXR specification type, which is the entire reason one binary
-// serves every mod in the fleet and every mod outside it.
+// The wire recorder is graphics-neutral. Native image capture is separately
+// opt-in and dispatched only for the D3D11 binding.
 //
 // It is an OBSERVER. It forwards every call unchanged and never alters a result.
 
@@ -12,11 +11,14 @@
 
 #include <openxr/openxr.h>
 #include <openxr/openxr_loader_negotiation.h>
+#include "xrtape_pixels.h"
 
 #include <atomic>
 #include <cstdarg>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -136,6 +138,16 @@ private:
 
 TraceWriter g_trace;
 std::atomic<uint64_t> g_waitSeq{0};
+struct FrameToken {
+    uint64_t seq = 0;
+    XrTime time = 0;
+};
+struct SessionFrames {
+    FrameToken pending;
+    FrameToken begun;
+};
+std::mutex g_framesMutex;
+std::unordered_map<XrSession, SessionFrames> g_frames;
 std::atomic<uint64_t> g_recordedFrames{0};
 std::atomic<bool> g_truncated{false};
 uint64_t g_maxFrames = 20000;   // ~3.7 minutes at 90 Hz; overridable
@@ -288,6 +300,11 @@ struct Dispatch {
     PFN_xrBeginSession BeginSession = nullptr;
     PFN_xrEndSession EndSession = nullptr;
     PFN_xrCreateSwapchain CreateSwapchain = nullptr;
+    PFN_xrDestroySwapchain DestroySwapchain = nullptr;
+    PFN_xrEnumerateSwapchainImages EnumerateSwapchainImages = nullptr;
+    PFN_xrAcquireSwapchainImage AcquireSwapchainImage = nullptr;
+    PFN_xrWaitSwapchainImage WaitSwapchainImage = nullptr;
+    PFN_xrReleaseSwapchainImage ReleaseSwapchainImage = nullptr;
     PFN_xrCreateReferenceSpace CreateReferenceSpace = nullptr;
     PFN_xrLocateViews LocateViews = nullptr;
     PFN_xrWaitFrame WaitFrame = nullptr;
@@ -323,6 +340,11 @@ XrResult XRAPI_CALL TapeDestroyInstance(XrInstance instance) {
         line += "}";
         Emit(line);
         g_trace.Close();
+    }
+    pixels::start(0);
+    {
+        std::lock_guard<std::mutex> lock(g_framesMutex);
+        g_frames.clear();
     }
     return g_next.DestroyInstance ? g_next.DestroyInstance(instance)
                                   : XR_ERROR_FUNCTION_UNSUPPORTED;
@@ -410,6 +432,13 @@ XrResult XRAPI_CALL TapeCreateSession(XrInstance instance, const XrSessionCreate
     }
 
     const XrResult result = g_next.CreateSession(instance, createInfo, session);
+    if (XR_SUCCEEDED(result) && session) {
+        {
+            std::lock_guard<std::mutex> lock(g_framesMutex);
+            g_frames.try_emplace(*session);
+        }
+        try { pixels::session_created(*session, bindingType == kBindingD3D11); } catch (...) {}
+    }
 
     std::string line = "{\"r\":\"session\",\"binding\":";
     AppendEscaped(line, binding ? binding : "unknown");
@@ -427,6 +456,9 @@ XrResult XRAPI_CALL TapeCreateSession(XrInstance instance, const XrSessionCreate
 XrResult XRAPI_CALL TapeCreateSwapchain(XrSession session, const XrSwapchainCreateInfo* createInfo,
                                         XrSwapchain* swapchain) {
     const XrResult result = g_next.CreateSwapchain(session, createInfo, swapchain);
+    if (XR_SUCCEEDED(result) && createInfo && swapchain) {
+        try { pixels::swapchain_created(session, *swapchain, *createInfo); } catch (...) {}
+    }
     if (createInfo) {
         std::string line = "{\"r\":\"swapchain\",\"handle\":";
         AppendUInt(line, (XR_SUCCEEDED(result) && swapchain) ? HandleId(*swapchain) : 0);
@@ -451,6 +483,53 @@ XrResult XRAPI_CALL TapeCreateSwapchain(XrSession session, const XrSwapchainCrea
         line += "}";
         Emit(line);
     }
+    return result;
+}
+
+XrResult XRAPI_CALL TapeDestroySession(XrSession session) {
+    const XrResult result = g_next.DestroySession(session);
+    if (XR_SUCCEEDED(result)) {
+        pixels::session_destroyed(session);
+        std::lock_guard<std::mutex> lock(g_framesMutex);
+        g_frames.erase(session);
+    }
+    return result;
+}
+
+XrResult XRAPI_CALL TapeDestroySwapchain(XrSwapchain chain) {
+    const XrResult result = g_next.DestroySwapchain(chain);
+    if (XR_SUCCEEDED(result)) pixels::swapchain_destroyed(chain);
+    return result;
+}
+
+XrResult XRAPI_CALL TapeEnumerateSwapchainImages(XrSwapchain chain, uint32_t capacity,
+                                                uint32_t* count, XrSwapchainImageBaseHeader* images) {
+    const XrResult result = g_next.EnumerateSwapchainImages(chain, capacity, count, images);
+    if (XR_SUCCEEDED(result) && count && capacity && *count <= capacity) {
+        try { pixels::enumerated(chain, *count, images); } catch (...) {}
+    }
+    return result;
+}
+
+XrResult XRAPI_CALL TapeAcquireSwapchainImage(XrSwapchain chain,
+                                             const XrSwapchainImageAcquireInfo* info, uint32_t* index) {
+    const XrResult result = g_next.AcquireSwapchainImage(chain, info, index);
+    if (XR_SUCCEEDED(result) && index) {
+        try { pixels::acquired(chain, *index); } catch (...) {}
+    }
+    return result;
+}
+
+XrResult XRAPI_CALL TapeWaitSwapchainImage(XrSwapchain chain, const XrSwapchainImageWaitInfo* info) {
+    const XrResult result = g_next.WaitSwapchainImage(chain, info);
+    if (XR_SUCCEEDED(result) && result != XR_TIMEOUT_EXPIRED) pixels::waited(chain);
+    return result;
+}
+
+XrResult XRAPI_CALL TapeReleaseSwapchainImage(XrSwapchain chain, const XrSwapchainImageReleaseInfo* info) {
+    try { pixels::copy_before_release(chain); } catch (...) {}
+    const XrResult result = g_next.ReleaseSwapchainImage(chain, info);
+    pixels::released(chain, XR_SUCCEEDED(result));
     return result;
 }
 
@@ -486,6 +565,11 @@ XrResult XRAPI_CALL TapeBeginSession(XrSession session, const XrSessionBeginInfo
 
 XrResult XRAPI_CALL TapeEndSession(XrSession session) {
     const XrResult result = g_next.EndSession(session);
+    if (XR_SUCCEEDED(result)) {
+        std::lock_guard<std::mutex> lock(g_framesMutex);
+        auto it = g_frames.find(session);
+        if (it != g_frames.end()) it->second = {};
+    }
     std::string line = "{\"r\":\"endsession\",\"result\":";
     AppendInt(line, static_cast<long long>(result));
     line += "}";
@@ -522,6 +606,12 @@ XrResult XRAPI_CALL TapeWaitFrame(XrSession session, const XrFrameWaitInfo* fram
     const XrResult result = g_next.WaitFrame(session, frameWaitInfo, frameState);
     const int64_t after = Qpc();
     const uint64_t seq = g_waitSeq.fetch_add(1) + 1;
+    const bool valid = XR_SUCCEEDED(result) && frameState;
+    if (valid) {
+        std::lock_guard<std::mutex> lock(g_framesMutex);
+        auto it = g_frames.find(session);
+        if (it != g_frames.end()) it->second.pending = {seq, frameState->predictedDisplayTime};
+    }
 
     if (g_recordedFrames.load() >= g_maxFrames) {
         g_truncated.store(true);
@@ -530,12 +620,14 @@ XrResult XRAPI_CALL TapeWaitFrame(XrSession session, const XrFrameWaitInfo* fram
 
     std::string line = "{\"r\":\"wait\",\"seq\":";
     AppendInt(line, static_cast<long long>(seq));
+    line += ",\"session\":";
+    AppendUInt(line, HandleId(session));
     line += ",\"displayTime\":";
-    AppendInt(line, frameState ? static_cast<long long>(frameState->predictedDisplayTime) : 0);
+    AppendInt(line, valid ? static_cast<long long>(frameState->predictedDisplayTime) : 0);
     line += ",\"displayPeriod\":";
-    AppendInt(line, frameState ? static_cast<long long>(frameState->predictedDisplayPeriod) : 0);
+    AppendInt(line, valid ? static_cast<long long>(frameState->predictedDisplayPeriod) : 0);
     line += ",\"shouldRender\":";
-    line += (frameState && frameState->shouldRender) ? "true" : "false";
+    line += (valid && frameState->shouldRender) ? "true" : "false";
     line += ",\"qpcIn\":";
     AppendInt(line, before);
     line += ",\"qpcOut\":";
@@ -549,11 +641,29 @@ XrResult XRAPI_CALL TapeWaitFrame(XrSession session, const XrFrameWaitInfo* fram
 
 XrResult XRAPI_CALL TapeBeginFrame(XrSession session, const XrFrameBeginInfo* frameBeginInfo) {
     const int64_t before = Qpc();
-    const XrResult result = g_next.BeginFrame(session, frameBeginInfo);
+    XrResult result;
+    uint64_t seq = 0;
+    {
+        // Begin can release the next wait in the runtime. Serialize publication
+        // of the tokens so that return cannot overwrite the wait begin consumes.
+        std::lock_guard<std::mutex> lock(g_framesMutex);
+        result = g_next.BeginFrame(session, frameBeginInfo);
+        auto it = g_frames.find(session);
+        if (it != g_frames.end()) {
+            auto& frames = it->second;
+            seq = frames.pending.seq;
+            if (XR_SUCCEEDED(result)) {
+                frames.begun = frames.pending;
+                frames.pending = {};
+            }
+        }
+    }
     if (g_recordedFrames.load() >= g_maxFrames) return result;
 
     std::string line = "{\"r\":\"begin\",\"seq\":";
-    AppendInt(line, static_cast<long long>(g_waitSeq.load()));
+    AppendUInt(line, seq);
+    line += ",\"session\":";
+    AppendUInt(line, HandleId(session));
     line += ",\"qpc\":";
     AppendInt(line, before);
     line += ",\"result\":";
@@ -566,6 +676,22 @@ XrResult XRAPI_CALL TapeBeginFrame(XrSession session, const XrFrameBeginInfo* fr
 XrResult XRAPI_CALL TapeLocateViews(XrSession session, const XrViewLocateInfo* viewLocateInfo,
                                     XrViewState* viewState, uint32_t viewCapacityInput,
                                     uint32_t* viewCountOutput, XrView* views) {
+    uint64_t seq = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_framesMutex);
+        auto it = g_frames.find(session);
+        if (it != g_frames.end() && viewLocateInfo) {
+            const auto& frames = it->second;
+            const XrTime time = viewLocateInfo->displayTime;
+            const bool pending = frames.pending.seq && frames.pending.time == time;
+            const bool begun = frames.begun.seq && frames.begun.time == time;
+            if (pending != begun) seq = pending ? frames.pending.seq : frames.begun.seq;
+            // With one outstanding frame a different locate time is still
+            // evidence. With two, leave it unassigned rather than guessing.
+            else if (!pending && (!frames.pending.seq || !frames.begun.seq))
+                seq = frames.pending.seq ? frames.pending.seq : frames.begun.seq;
+        }
+    }
     const XrResult result = g_next.LocateViews(session, viewLocateInfo, viewState,
                                                viewCapacityInput, viewCountOutput, views);
     if (!XR_SUCCEEDED(result) || !views || viewCapacityInput == 0 || !viewCountOutput) {
@@ -577,7 +703,9 @@ XrResult XRAPI_CALL TapeLocateViews(XrSession session, const XrViewLocateInfo* v
         (*viewCountOutput < viewCapacityInput) ? *viewCountOutput : viewCapacityInput;
 
     std::string line = "{\"r\":\"views\",\"seq\":";
-    AppendInt(line, static_cast<long long>(g_waitSeq.load()));
+    AppendUInt(line, seq);
+    line += ",\"session\":";
+    AppendUInt(line, HandleId(session));
     line += ",\"displayTime\":";
     AppendInt(line, viewLocateInfo ? static_cast<long long>(viewLocateInfo->displayTime) : 0);
     line += ",\"viewConfig\":";
@@ -603,6 +731,38 @@ XrResult XRAPI_CALL TapeLocateViews(XrSession session, const XrViewLocateInfo* v
     return result;
 }
 
+void AppendSubimage(std::string& out, const XrSwapchainSubImage& sub) {
+    out += "{\"swapchain\":";
+    AppendUInt(out, HandleId(sub.swapchain));
+    out += ",\"arrayIndex\":";
+    AppendInt(out, sub.imageArrayIndex);
+    out += ",\"rect\":[";
+    AppendInt(out, sub.imageRect.offset.x); out += ',';
+    AppendInt(out, sub.imageRect.offset.y); out += ',';
+    AppendInt(out, sub.imageRect.extent.width); out += ',';
+    AppendInt(out, sub.imageRect.extent.height);
+    out += "]}";
+}
+
+void AppendQuadLayer(std::string& out, const XrCompositionLayerQuad& quad) {
+    out += "{\"type\":\"quad\",\"structType\":";
+    AppendInt(out, quad.type);
+    out += ",\"flags\":";
+    AppendUInt(out, quad.layerFlags);
+    out += ",\"space\":";
+    AppendUInt(out, HandleId(quad.space));
+    out += ",\"eyeVisibility\":";
+    AppendInt(out, quad.eyeVisibility);
+    out += ",\"pose\":";
+    AppendPose(out, quad.pose);
+    out += ",\"size\":[";
+    AppendFloat(out, quad.size.width); out += ',';
+    AppendFloat(out, quad.size.height);
+    out += "],\"sub\":";
+    AppendSubimage(out, quad.subImage);
+    out += '}';
+}
+
 void AppendProjectionLayer(std::string& out, const XrCompositionLayerProjection* proj) {
     out += "{\"type\":\"projection\",\"flags\":";
     AppendInt(out, static_cast<long long>(proj->layerFlags));
@@ -616,16 +776,8 @@ void AppendProjectionLayer(std::string& out, const XrCompositionLayerProjection*
         AppendPose(out, view.pose);
         out += ",\"fov\":";
         AppendFov(out, view.fov);
-        out += ",\"sub\":{\"swapchain\":";
-        AppendUInt(out, HandleId(view.subImage.swapchain));
-        out += ",\"arrayIndex\":";
-        AppendInt(out, view.subImage.imageArrayIndex);
-        out += ",\"rect\":[";
-        AppendInt(out, view.subImage.imageRect.offset.x); out += ',';
-        AppendInt(out, view.subImage.imageRect.offset.y); out += ',';
-        AppendInt(out, view.subImage.imageRect.extent.width); out += ',';
-        AppendInt(out, view.subImage.imageRect.extent.height);
-        out += "]}";
+        out += ",\"sub\":";
+        AppendSubimage(out, view.subImage);
 
         // Depth is in the schema at v1 deliberately. SOMAVR submits
         // XrCompositionLayerDepthInfoKHR, and the runtime it was tested against
@@ -643,9 +795,11 @@ void AppendProjectionLayer(std::string& out, const XrCompositionLayerProjection*
                 out += ",\"maxDepth\":";
                 AppendFloat(out, depth->maxDepth);
                 out += ",\"nearZ\":";
-                AppendFloat(out, depth->nearZ);
+                if (depth->nearZ == std::numeric_limits<float>::infinity()) AppendEscaped(out, "inf");
+                else AppendFloat(out, depth->nearZ);
                 out += ",\"farZ\":";
-                AppendFloat(out, depth->farZ);
+                if (depth->farZ == std::numeric_limits<float>::infinity()) AppendEscaped(out, "inf");
+                else AppendFloat(out, depth->farZ);
                 out += ",\"swapchain\":";
                 AppendUInt(out, HandleId(depth->subImage.swapchain));
                 out += ",\"arrayIndex\":";
@@ -662,17 +816,33 @@ void AppendProjectionLayer(std::string& out, const XrCompositionLayerProjection*
 
 XrResult XRAPI_CALL TapeEndFrame(XrSession session, const XrFrameEndInfo* frameEndInfo) {
     const int64_t qpc = Qpc();
-    const XrResult result = g_next.EndFrame(session, frameEndInfo);
-
-    const uint64_t recorded = g_recordedFrames.load();
-    if (recorded >= g_maxFrames) {
-        g_truncated.store(true);
-        return result;
+    uint64_t seq = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_framesMutex);
+        auto it = g_frames.find(session);
+        if (it != g_frames.end()) seq = it->second.begun.seq;
     }
-    g_recordedFrames.store(recorded + 1);
+    const XrResult result = g_next.EndFrame(session, frameEndInfo);
+    if (XR_SUCCEEDED(result)) {
+        std::lock_guard<std::mutex> lock(g_framesMutex);
+        auto it = g_frames.find(session);
+        if (it != g_frames.end() && it->second.begun.seq == seq) it->second.begun = {};
+    }
+
+    uint64_t recorded = g_recordedFrames.load();
+    do {
+        if (recorded >= g_maxFrames) {
+            g_truncated.store(true);
+            return result;
+        }
+    } while (!g_recordedFrames.compare_exchange_weak(recorded, recorded + 1));
+    const XrCompositionLayerProjection* stereo = nullptr;
+    uint32_t stereoLayer = 0;
 
     std::string line = "{\"r\":\"end\",\"seq\":";
-    AppendInt(line, static_cast<long long>(g_waitSeq.load()));
+    AppendUInt(line, seq);
+    line += ",\"session\":";
+    AppendUInt(line, HandleId(session));
     line += ",\"displayTime\":";
     AppendInt(line, frameEndInfo ? static_cast<long long>(frameEndInfo->displayTime) : 0);
     line += ",\"blendMode\":";
@@ -690,8 +860,11 @@ XrResult XRAPI_CALL TapeEndFrame(XrSession session, const XrFrameEndInfo* frameE
                 continue;
             }
             if (header->type == XR_TYPE_COMPOSITION_LAYER_PROJECTION) {
-                AppendProjectionLayer(
-                    line, reinterpret_cast<const XrCompositionLayerProjection*>(header));
+                const auto* projection = reinterpret_cast<const XrCompositionLayerProjection*>(header);
+                AppendProjectionLayer(line, projection);
+                if (!stereo && projection->viewCount == 2) { stereo = projection; stereoLayer = i; }
+            } else if (header->type == XR_TYPE_COMPOSITION_LAYER_QUAD) {
+                AppendQuadLayer(line, *reinterpret_cast<const XrCompositionLayerQuad*>(header));
             } else {
                 line += "{\"type\":\"other\",\"structType\":";
                 AppendInt(line, static_cast<long long>(header->type));
@@ -707,6 +880,44 @@ XrResult XRAPI_CALL TapeEndFrame(XrSession session, const XrFrameEndInfo* frameE
     AppendInt(line, static_cast<long long>(result));
     line += "}";
     Emit(line);
+
+    if (stereo && XR_SUCCEEDED(result) && pixels::enabled()) {
+        for (unsigned eye = 0; eye < 2; ++eye) {
+            const auto& sub = stereo->views[eye].subImage;
+            pixels::Image image;
+            try {
+                image = pixels::save(sub, g_trace.Path(), recorded + 1, eye);
+            } catch (...) {
+                image.status = "capture-failed";
+            }
+            std::string row = "{\"r\":\"image\",\"source\":\"submitted\",\"frame\":";
+            AppendUInt(row, recorded + 1);
+            row += ",\"seq\":";
+            AppendUInt(row, seq);
+            row += ",\"displayTime\":";
+            AppendInt(row, frameEndInfo->displayTime);
+            row += ",\"layer\":";
+            AppendUInt(row, stereoLayer);
+            row += ",\"eye\":";
+            AppendUInt(row, eye);
+            row += ",\"sub\":";
+            AppendSubimage(row, sub);
+            row += ",\"status\":";
+            AppendEscaped(row, image.status);
+            if (!image.file.empty()) {
+                row += ",\"file\":";
+                AppendEscaped(row, image.file.c_str());
+                row += ",\"imageIndex\":";
+                AppendUInt(row, image.index);
+                row += ",\"format\":";
+                AppendInt(row, image.format);
+                row += image.srgb ? ",\"srgb\":true" : ",\"srgb\":false";
+            }
+            row += '}';
+            Emit(row);
+        }
+        pixels::finish_frame();
+    }
 
     PollStamp(qpc);
     if ((recorded % 256) == 0) g_trace.Flush();
@@ -729,7 +940,15 @@ XrResult XRAPI_CALL TapeGetInstanceProcAddr(XrInstance instance, const char* nam
         XRTAPE_INTERCEPT("xrEnumerateViewConfigurationViews",
                          TapeEnumerateViewConfigurationViews)
         XRTAPE_INTERCEPT("xrCreateSession", TapeCreateSession)
+        XRTAPE_INTERCEPT("xrDestroySession", TapeDestroySession)
         XRTAPE_INTERCEPT("xrCreateSwapchain", TapeCreateSwapchain)
+        if (pixels::enabled()) {
+            XRTAPE_INTERCEPT("xrDestroySwapchain", TapeDestroySwapchain)
+            XRTAPE_INTERCEPT("xrEnumerateSwapchainImages", TapeEnumerateSwapchainImages)
+            XRTAPE_INTERCEPT("xrAcquireSwapchainImage", TapeAcquireSwapchainImage)
+            XRTAPE_INTERCEPT("xrWaitSwapchainImage", TapeWaitSwapchainImage)
+            XRTAPE_INTERCEPT("xrReleaseSwapchainImage", TapeReleaseSwapchainImage)
+        }
         XRTAPE_INTERCEPT("xrCreateReferenceSpace", TapeCreateReferenceSpace)
         XRTAPE_INTERCEPT("xrBeginSession", TapeBeginSession)
         XRTAPE_INTERCEPT("xrEndSession", TapeEndSession)
@@ -785,6 +1004,7 @@ void OpenTrace(const XrInstanceCreateInfo* createInfo) {
         if (parsed > 0) g_maxFrames = static_cast<uint64_t>(parsed);
     }
     g_stampPath = EnvOrEmpty("XRTAPE_STAMP_FILE");
+    const long captureFrames = std::strtol(EnvOrEmpty("XRTAPE_CAPTURE_FRAMES").c_str(), nullptr, 10);
 
     const std::string dir = TraceDirectory();
     MakeDirectories(dir);
@@ -804,6 +1024,7 @@ void OpenTrace(const XrInstanceCreateInfo* createInfo) {
     snprintf(file, sizeof(file), "%s\\trace-%s-%lu-%s.ndjson", dir.c_str(), exeName,
              GetCurrentProcessId(), stamp);
     if (!g_trace.Open(file)) return;
+    pixels::start(captureFrames > 0 ? static_cast<unsigned>(captureFrames > 16 ? 16 : captureFrames) : 0);
 
     std::string line = "{\"r\":\"header\",\"schema\":";
     AppendInt(line, kSchemaVersion);
@@ -887,6 +1108,11 @@ XrResult XRAPI_CALL TapeCreateApiLayerInstance(const XrInstanceCreateInfo* info,
     Load(*instance, "xrBeginSession", &g_next.BeginSession);
     Load(*instance, "xrEndSession", &g_next.EndSession);
     Load(*instance, "xrCreateSwapchain", &g_next.CreateSwapchain);
+    Load(*instance, "xrDestroySwapchain", &g_next.DestroySwapchain);
+    Load(*instance, "xrEnumerateSwapchainImages", &g_next.EnumerateSwapchainImages);
+    Load(*instance, "xrAcquireSwapchainImage", &g_next.AcquireSwapchainImage);
+    Load(*instance, "xrWaitSwapchainImage", &g_next.WaitSwapchainImage);
+    Load(*instance, "xrReleaseSwapchainImage", &g_next.ReleaseSwapchainImage);
     Load(*instance, "xrCreateReferenceSpace", &g_next.CreateReferenceSpace);
     Load(*instance, "xrLocateViews", &g_next.LocateViews);
     Load(*instance, "xrWaitFrame", &g_next.WaitFrame);

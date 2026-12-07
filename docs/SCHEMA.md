@@ -50,6 +50,7 @@ Per frame:
 | `begin` | `seq`, `qpc`, `result` |
 | `views` | `seq`, `displayTime`, `viewConfig`, `space`, `stateFlags`, `views[]`, `qpc` |
 | `end` | `seq`, `displayTime`, `blendMode`, `layerCount`, `layers[]`, `qpc`, `result` |
+| `image` | Optional D3D11 submitted pixels. `source`, `frame`, `seq`, `displayTime`, `layer`, `eye`, `sub`, `status`. Successful captures add `file`, `imageIndex`, `format`, and `srgb`. |
 
 Emitted last:
 
@@ -111,6 +112,17 @@ above for every other consumer.
 
 ## Handles
 
+A quad in `end.layers[]` has `type: "quad"`, numeric `structType`, `flags`,
+`space`, `eyeVisibility`, the full `pose`, `size: [width, height]` in meters,
+and `sub` with the same swapchain, slice and rectangle fields as projection
+views. Earlier traces may represent quads as `other` with type and flags only.
+An infinite projection depth clip plane is serialized as the string `"inf"`.
+
+Image records use `source: "submitted"` and group by `frame` (the recorded
+end-call ordinal) and zero-based `layer`. `eye` is zero-based within the
+projection. `file` is a sibling PPM filename. A failed capture has an explicit
+status and no file reference. See [capture usage](PIXEL_CAPTURE.md).
+
 `swapchain` and `space` handles are **opaque identity tokens**. Compare them for
 equality; never interpret them, and never persist one across runs.
 
@@ -120,22 +132,20 @@ user-mode pointers stay well below 2^53, so a JSON consumer that parses numbers
 as doubles will still round-trip them — but a consumer that needs certainty
 should treat them as opaque strings on read.
 
-## Frame correlation, and its limit
+## Frame correlation
 
-Records are correlated by **`seq`**, the layer's own `xrWaitFrame` counter — not
-by `displayTime`.
+Frame records carry an opaque `session` and a `seq` assigned by the layer.
+A successful wait publishes a pending token. Begin consumes it and end uses
+the begun token, even if another wait has already returned. Locate samples
+use the matching outstanding predicted time where available. If only one
+frame is outstanding, a locate at another time is still retained for mismatch
+checks. An ambiguous locate uses `seq: 0` and remains in the raw trace.
 
-That is not an implementation detail. Using `displayTime` as the key would put a
-frame whose views were located for one time and submitted for another into two
-separate frames, and silently turn the check that exists to catch exactly that
-(`eye_pair_shares_display_time`) into a skip. The key must not be the thing under
-test.
-
-**Stated limit:** an application that waits for frame N+1 on another thread
-before ending frame N will correlate approximately, because `begin`, `views` and
-`end` each stamp the counter's value at the moment they run. Every client taped
-so far is single-threaded through the frame loop. If a decoupled one appears, the
-fix is a per-frame token threaded from `xrWaitFrame`, which is an additive change.
+End tokens come from call order, so a bad submitted time can still be flagged.
+Failed wait, begin and end calls remain in the trace with their return codes.
+The checker flags those calls and uses accepted submissions for geometry.
+Older traces remain readable. Duplicate lifecycle records are flagged because
+an older pipelined recording may have reused a sequence number.
 
 ## Environment
 

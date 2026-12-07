@@ -27,8 +27,8 @@ Because it sits at a specification boundary rather than inside a game:
 
 - it needs **no integration**: it works on every mod in the fleet today, and on
   mods you did not write;
-- it links **no graphics API**, so one binary covers D3D9/10/11/12, OpenGL,
-  Vulkan and headless;
+- one binary records the OpenXR wire across D3D9/10/11/12, OpenGL, Vulkan and
+  headless;
 - it reads **the wire, not the mod's variables**, so a mod that lies to itself
   cannot lie to the trace.
 
@@ -119,15 +119,9 @@ recorded everything, right up until you read the results.
   `LoadLibrary`s a runtime DLL and calls its dispatch table directly never
   creates a loader instance, so there is nothing to insert a layer into.
   Sims4VR's `xrprobe` is deliberately built that way; real mods use the loader.
-- **v1 records geometry, contract and timing — not pixels.** That is where the
-  most generic checks live, and it is what keeps one binary working across every
-  graphics binding. `eye_subimages_distinct` proves different submitted resource
-  identities, not different or correct pixel content; BioShock session 74's
-  per-eye hand/weapon divergence is invisible here by construction. Per-eye
-  capture is the v2 boundary and requires a separately synchronized backend for
-  each graphics API; xr-sim already provides the D3D11 reference implementation.
-  [The staged extension design](docs/PIXEL_CAPTURE.md) defines the capture point,
-  renderer backends, additive trace records, and required negative controls.
+- **Wire checks measure geometry, contract and timing.** The optional D3D11
+  capture records submitted eye pixels for offline comparison. See
+  [Stereo pixel capture](docs/PIXEL_CAPTURE.md) for usage and supported formats.
 - **A pass is not a headset.** Comfort, depth, world scale and whether something
   *feels* right remain irreducibly human.
 
@@ -144,7 +138,7 @@ recorded everything, right up until you read the results.
 | `docs/SCHEMA.md` | the trace format, and its versioning promise |
 | `docs/CHECKS.md` | every check, and what is not covered |
 
-Only the OpenXR headers are required to build. A pinned copy is bundled under
+The Windows SDK and OpenXR headers are required to build. A pinned copy is bundled under
 `third_party/openxr`; advanced builds can override it with
 `-DXRTAPE_OPENXR_INCLUDE=`.
 
