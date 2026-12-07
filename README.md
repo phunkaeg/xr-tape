@@ -148,6 +148,9 @@ Only the OpenXR headers are required to build. A pinned copy is bundled under
 `third_party/openxr`; advanced builds can override it with
 `-DXRTAPE_OPENXR_INCLUDE=`.
 
+Licensed under the [MIT License](LICENSE). Bundled OpenXR headers retain their
+upstream Apache-2.0 license. See [NOTICE.md](NOTICE.md).
+
 The installer writes API-layer manifests as BOM-free UTF-8 and validates the
 installed JSON before returning. Preserve that explicit encoding: Windows
 PowerShell 5.1's `Set-Content -Encoding UTF8` adds a BOM that the OpenXR loader
